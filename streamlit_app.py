@@ -3,7 +3,10 @@ import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
+import zipfile
+import xml.etree.ElementTree as ET
 import os
+import io
 
 st.set_page_config(
     page_title="Health Analytics BI | Gestão Populacional",
@@ -30,14 +33,57 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
+def extrair_celula(celula):
+    t = celula.attrib.get("t", "")
+    if t == "inlineStr":
+        return "".join([el.text for el in celula.iter() if el.tag.endswith("}t") and el.text])
+    for el in celula.iter():
+        if el.tag.endswith("}v") and el.text is not None:
+            txt = el.text.strip()
+            try:
+                return float(txt) if "." in txt else int(txt)
+            except ValueError:
+                return txt
+    return ""
+
+
 @st.cache_data
-def carregar_excel(arquivo_ou_caminho):
-    xls = pd.ExcelFile(arquivo_ou_caminho)
-    df_ben = pd.read_excel(xls, "Beneficiarios")
-    df_uti = pd.read_excel(xls, "Utilizacao_Sinistros")
-    df_reg = pd.read_excel(xls, "Regras_Elegibilidade")
-    cols_uti = [c for c in df_uti.columns if c not in ["ID_Beneficiario", "Carteira"]]
-    df_full = pd.merge(df_ben, df_uti[["ID_Beneficiario"] + cols_uti], on="ID_Beneficiario", how="left")
+def carregar_excel_nativo(conteudo_bytes):
+    abas = {}
+    with zipfile.ZipFile(io.BytesIO(conteudo_bytes), "r") as zf:
+        wb_xml = ET.fromstring(zf.read("xl/workbook.xml"))
+        nomes = [el.attrib["name"] for el in wb_xml.iter() if el.tag.endswith("}sheet")]
+        for idx, nome in enumerate(nomes, start=1):
+            sheet_xml = ET.fromstring(zf.read(f"xl/worksheets/sheet{idx}.xml"))
+            linhas = []
+            for row in sheet_xml.iter():
+                if row.tag.endswith("}row"):
+                    vals = [extrair_celula(c) for c in row if c.tag.endswith("}c")]
+                    if vals:
+                        linhas.append(vals)
+            if len(linhas) >= 2:
+                cab = [str(h).strip() for h in linhas[0]]
+                abas[nome] = pd.DataFrame(linhas[1:], columns=cab)
+
+    df_ben = abas.get("Beneficiarios", pd.DataFrame())
+    df_uti = abas.get("Utilizacao_Sinistros", pd.DataFrame())
+    df_reg = abas.get("Regras_Elegibilidade", pd.DataFrame())
+
+    if not df_ben.empty and not df_uti.empty:
+        cols_uti = [c for c in df_uti.columns if c not in ["ID_Beneficiario", "Carteira"]]
+        df_full = pd.merge(df_ben, df_uti[["ID_Beneficiario"] + cols_uti], on="ID_Beneficiario", how="left")
+    else:
+        df_full = df_ben
+
+    cols_num = [
+        "Idade", "Receita_Mensal_R$", "Custo_Mensal_PMPM_R$", "Custo_Total_Anual_R$",
+        "Qtd_Consultas_12m", "Qtd_Exames_12m", "Idas_Pronto_Socorro_12m", "Internacoes_12m",
+        "Custo_Consultas_R$", "Custo_Exames_R$", "Custo_PS_Internacao_R$"
+    ]
+    for col in cols_num:
+        if col in df_full.columns:
+            df_full[col] = pd.to_numeric(df_full[col], errors="coerce").fillna(0)
+
     return df_full, df_reg
 if not os.path.exists("base_health_analytics.xlsx"):
     from gerar_dados import exportar_excel
@@ -62,10 +108,11 @@ with st.sidebar:
     st.divider()
     upload = st.file_uploader("Importar Nova Planilha (.xlsx)", type=["xlsx"])
     if upload is not None:
-        df_raw, df_regras = carregar_excel(upload)
+        df_raw, df_regras = carregar_excel_nativo(upload.read())
         st.success("Nova base carregada!")
     else:
-        df_raw, df_regras = carregar_excel("base_health_analytics.xlsx")
+        with open("base_health_analytics.xlsx", "rb") as f:
+            df_raw, df_regras = carregar_excel_nativo(f.read())
 
     st.divider()
     st.markdown("**FILTROS GLOBAIS**")
